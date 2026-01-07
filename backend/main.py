@@ -1,91 +1,114 @@
-from fastapi import FastAPI
+import logging
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from controllers.classify import classify_comments
-from pydantic import BaseModel
-from fastapi import FastAPI, HTTPException
-import pandas as pd
+from pydantic import BaseModel, validator
 import os
-import json
-import requests
-from dotenv import load_dotenv
 
-load_dotenv()
+# Import services and utilities
+from services.facebook_service import FacebookService
+from controllers.classify import classify_comments
+from utils import config, logger
+
 app = FastAPI()
-PAGE_ID = os.getenv("FB_PAGE_ID")
-ACCESS_TOKEN = os.getenv("FB_ACCESS_TOKEN")
-# post_id = "122098429155169978"
-def scrape_facebook_comments(page_id: str, post_id: str, access_token: str):
-    """
-    Scrapes comments from a specific Facebook post.
-    """
-    url = f"https://graph.facebook.com/v18.0/{page_id}_{post_id}"
-    params = {
-        "fields": "comments.limit(100){from{id,name,link},message,created_time,like_count}",
-        "access_token": access_token
-    }
 
-    try:
-        response = requests.get(url, params=params)
-        response.raise_for_status()  
-        data = response.json()
-
-        comments_raw = data.get("comments", {}).get("data", [])
-
-        if not comments_raw:
-            return 0  
-
-        comments = [{"Comments": c.get("message", "")} for c in comments_raw]
-
-        df = pd.DataFrame(comments)
-
-        
-        BASE_DIR = os.path.dirname(os.path.abspath(__file__)) 
-        DATA_DIR = os.path.join(BASE_DIR, "data")
-        os.makedirs(DATA_DIR, exist_ok=True)  
-
-        file_path = os.path.join(DATA_DIR, "comment.xlsx")
-        df.to_excel(file_path, index=False)
-
-        print(f"Excel file saved as {file_path}")
-        return len(comments)
-
-    except requests.exceptions.RequestException as e:
-        print(f"Error making request to Facebook Graph API: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to scrape comments: {e}")
-    except (KeyError, json.JSONDecodeError) as e:
-        print(f"Error parsing Facebook API response: {e}")
-        raise HTTPException(status_code=500, detail="Error parsing data from Facebook.")
-    except Exception as e:
-        print(f"An unexpected error occurred: {e}")
-        raise HTTPException(status_code=500, detail="An internal server error occurred.")
-
+# Configure CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://localhost:3000"],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=[
+        "X-FB-Page-Id",
+        "X-FB-Access-Token",
+        "X-Gemini-Api-Key",
+        "Content-Type"
+    ],
 )
+
+def get_credentials(request: Request) -> tuple[str, str]:
+    """Extract and validate credentials from headers with fallback."""
+    page_id = request.headers.get("X-FB-Page-Id", "").strip() or config.fb_page_id
+    access_token = request.headers.get("X-FB-Access-Token", "").strip() or config.fb_access_token
+
+    if not page_id or not access_token:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing credentials. Provide X-FB-Page-Id and X-FB-Access-Token headers."
+        )
+
+    return page_id, access_token
 
 class PostRequest(BaseModel):
     post_id: str
 
+    @validator('post_id')
+    def validate_post_id(cls, v):
+        if not v or not v.strip():
+            raise ValueError('post_id cannot be empty')
+        return v.strip()
+
+@app.get("/posts")
+def get_posts(request: Request):
+    """Fetch posts from Facebook page using credentials from headers."""
+    try:
+        page_id, access_token = get_credentials(request)
+        
+        # Use service instead of direct API calls
+        service = FacebookService()
+        service.page_id = page_id
+        service.access_token = access_token
+        
+        return service.get_recent_posts()
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error fetching posts: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="An internal error occurred")
+
 @app.post("/scrape")
-def scrape_comments_endpoint(data: PostRequest):
-    """
-    API endpoint to trigger scraping of comments for a given post_id.
-    """
-    total_comments = scrape_facebook_comments(PAGE_ID, data.post_id, ACCESS_TOKEN)
-    return {
-        "message": "Comments scraped successfully",
-        "total_comments": total_comments
-    }
+def scrape_comments_endpoint(data: PostRequest, request: Request):
+    """API endpoint to trigger scraping of comments for a given post_id."""
+    try:
+        page_id, access_token = get_credentials(request)
+        
+        # Use service instead of direct function
+        service = FacebookService()
+        service.page_id = page_id
+        service.access_token = access_token
+        
+        total_comments = service.scrape_comments(data.post_id)
+        
+        return {
+            "message": "Comments scraped successfully",
+            "total_comments": total_comments
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Unexpected error in scrape endpoint: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="An internal error occurred")
 
 @app.get("/classify")
-def get_classification(post_id: str):
-    result = classify_comments()
-    return {
-        "postId": post_id,
-        **result
-    }
+def get_classification(post_id: str, request: Request):
+    """Classify comments for a given post_id."""
+    try:
+        gemini_api_key = request.headers.get("X-Gemini-Api-Key", "").strip() or config.gemini_api_key
 
+        if not gemini_api_key:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing Gemini API key. Provide X-Gemini-Api-Key header."
+            )
+
+        result = classify_comments(gemini_api_key=gemini_api_key)
+        return {
+            "postId": post_id,
+            **result
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error in classification: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Classification failed")
